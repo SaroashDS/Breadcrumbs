@@ -86,7 +86,6 @@ def test_extension_not_installed_without_a_pairing_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
 
     report = doctor.extension_state(make_settings())
 
@@ -98,7 +97,6 @@ def test_extension_disconnected_when_paired_but_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
     (tmp_path / "browser-bridge.json").write_text(
         json.dumps({"port": 5643, "token": "a" * 64}), encoding="utf-8"
     )
@@ -111,28 +109,49 @@ def test_extension_disconnected_when_paired_but_silent(
     assert report["connected"] is False
 
 
-def test_extension_connected_when_the_bridge_has_a_client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_doctor_leaves_missing_home_absent(tmp_path, monkeypatch):
+    home = tmp_path / "absent"
+    monkeypatch.setenv("BREADCRUMBS_HOME", str(home))
+    monkeypatch.setattr(doctor, "bridge_reachable", lambda port: False)
+    assert not doctor.build_report()["data_dir_exists"]
+    assert not home.exists()
+    assert doctor.build_report(make_settings(browser_bridge_port=6421))["bridge"]["port"] == 6421
+
+
+def test_live_extension_diagnostics(tmp_path, monkeypatch):
+    import time
+
+    from breadcrumbs.bridge import BridgeServer
+
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
-    (tmp_path / "browser-bridge.json").write_text(
-        json.dumps({"port": 5643, "token": "b" * 64}), encoding="utf-8"
-    )
-    from breadcrumbs import bridge as bridge_module
-
-    monkeypatch.setattr(bridge_module.BridgeState, "client_connected", lambda self: True)
-
-    report = doctor.extension_state(make_settings())
-
-    assert report["status"] == doctor.EXTENSION_CONNECTED
+    server = BridgeServer(port=0, token="b" * 64).start()
+    try:
+        (tmp_path / "browser-bridge.json").write_text(
+            json.dumps({"port": server.port, "token": server.token}), encoding="utf-8"
+        )
+        report = doctor.build_report()
+        assert report["bridge"]["port"] == server.port
+        assert not report["extension"]["connected"]
+        assert server.state.client_seen == 0
+        server.state.client_seen = time.monotonic()
+        assert doctor._diagnostics(server.port, "a" * 64) == (False, [])
+        for version, expected in [(report["extension"]["bundled_version"], doctor.EXTENSION_CONNECTED),
+                                  ("0.0.1", doctor.EXTENSION_STALE)]:
+            server.state.receive_browser(dict(profile_id="private-profile", browser_instance_id="private-id",
+                                              extension_version=version, sent_at=time.time()))
+            report = doctor.build_report()
+            assert report["extension"]["status"] == expected
+            assert report["extension"]["versions"] == [version]
+            assert "private" not in json.dumps(report)
+            assert server.token not in json.dumps(report)
+    finally:
+        server.close()
 
 
 def test_report_never_leaks_tokens_titles_urls_or_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
     secret = "c" * 64
     (tmp_path / "browser-bridge.json").write_text(
         json.dumps({"port": 5643, "token": secret}), encoding="utf-8"
@@ -156,7 +175,6 @@ def test_json_report_has_a_stable_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(doctor, "bridge_reachable", lambda port: False)
     monkeypatch.setattr(doctor.platform, "system", lambda: "Windows")
     monkeypatch.setattr(doctor.platform, "release", lambda: "11")
@@ -192,7 +210,6 @@ def test_doctor_command_prints_text_and_json(
     from breadcrumbs.__main__ import main
 
     monkeypatch.setenv("BREADCRUMBS_HOME", str(tmp_path))
-    monkeypatch.setattr(doctor, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(doctor, "bridge_reachable", lambda port: False)
 
     monkeypatch.setattr("sys.argv", ["breadcrumbs", "doctor"])
