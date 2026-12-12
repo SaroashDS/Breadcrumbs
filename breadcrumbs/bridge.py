@@ -306,6 +306,17 @@ class BridgeServer:
             def do_GET(self):
                 if not self._authorized():
                     self._send(401, {"error": "Pairing required"})
+                elif self.path == "/v1/diagnostics":
+                    # A doctor probe must never refresh the extension heartbeat.
+                    with owner.state.lock:
+                        now = time.monotonic()
+                        versions = sorted({
+                            record["extension_version"] for record in owner.state.profiles.values()
+                            if now - record["received_at"] <= FRESH_SECONDS
+                            and re.fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,5}){0,3}", record["extension_version"])
+                        })
+                        connected = owner.state.client_connected()
+                    self._send(200, {"connected": connected, "versions": versions})
                 elif self.path == "/v1/status":
                     owner.state.client_seen = time.monotonic()
                     self._send(200, owner.state.status())

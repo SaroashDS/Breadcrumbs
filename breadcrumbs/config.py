@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
-def data_dir() -> Path:
+def data_dir(*, create: bool = True) -> Path:
     root = os.environ.get("BREADCRUMBS_HOME") or os.environ.get("TLOCK_HOME")
     if root:
         path = Path(root).expanduser()
@@ -15,7 +15,8 @@ def data_dir() -> Path:
         legacy = Path.home() / ".tlock"
         if legacy.exists() and not any((path / name).exists() for name in ("breadcrumbs.db", "config.json")):
             path = legacy  # Reuse history in place; never copy or move a live database.
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -58,7 +59,7 @@ class Settings:
 
     @classmethod
     def load(cls) -> "Settings":
-        path = data_dir() / "config.json"
+        path = data_dir(create=False) / "config.json"
         if not path.exists():
             return cls()
         try:
