@@ -8,7 +8,9 @@ command lines or stored session content.
 
 from __future__ import annotations
 
+import http.client
 import json
+import re
 import os
 import platform
 import shutil
@@ -90,38 +92,77 @@ def _manifest_version(path: Path) -> str | None:
     return str(version) if version else None
 
 
+def _pairing(settings: Settings) -> tuple[int, str | None]:
+    port = settings.browser_bridge_port
+    if type(port) is not int or not 1 <= port <= 65535:
+        port = 5643
+    try:
+        pair = json.loads((data_dir(create=False) / "browser-bridge.json").read_text(encoding="utf-8"))
+        if isinstance(pair, dict) and re.fullmatch(r"[a-f0-9]{64}", str(pair.get("token", ""))):
+            actual = pair.get("port", port)
+            if type(actual) is int and 1 <= actual <= 65535 and isinstance(pair["token"], str):
+                return actual, pair["token"]
+    except (ValueError, OSError):
+        pass
+    return port, None
+
+
+def _diagnostics(port: int, token: str) -> tuple[bool, list[str]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_TIMEOUT_SECONDS)
+    try:
+        conn.request("GET", "/v1/diagnostics", headers={"Authorization": f"Bearer {token}"})
+        response = conn.getresponse()
+        if response.status == 200:
+            data = json.loads(response.read(4096))
+            if isinstance(data, dict) and data.get("connected") is True:
+                versions = data.get("versions")
+                if isinstance(versions, list):
+                    return True, [v for v in versions if isinstance(v, str)
+                                  and re.fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,5}){0,3}", v)]
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return False, []
+
+
 def extension_state(settings: Settings) -> dict[str, Any]:
-    """Whether a paired extension is talking to the bridge, and how fresh it is.
+    port, token = _pairing(settings)
+    return _extension_state(port, token)
 
-    Reports versions only: no page titles, no URLs, no tab data.
-    """
-    from .bridge import BridgeState, pairing_file
 
+def _extension_state(port: int, token: str | None) -> dict[str, Any]:
     bundled = _manifest_version(Path(__file__).parent / "assets" / "browser-extension")
-    paired = pairing_file().is_file()
-    state = BridgeState()
-    connected = state.client_connected()
+    paired = token is not None
+    connected, versions = _diagnostics(port, token) if token else (False, [])
     report: dict[str, Any] = {
         "paired": paired,
         "bundled_version": bundled,
         "connected": connected,
+        "versions": versions,
     }
     if not paired:
         report["status"] = EXTENSION_NOT_INSTALLED
         report["detail"] = "no pairing file; run 'breadcrumbs browser setup'"
     elif not connected:
         report["status"] = EXTENSION_DISCONNECTED
-        report["detail"] = "paired, but no extension is connected to the bridge right now"
+        report["detail"] = "no live extension connection could be verified"
+    elif bundled and any(version != bundled for version in versions):
+        report["status"] = EXTENSION_STALE
+        report["detail"] = "a connected extension differs from the bundled version"
     else:
         report["status"] = EXTENSION_CONNECTED
         report["detail"] = "an extension is connected to the bridge"
     return report
 
 
-def build_report(settings: Settings | None = None, *, bridge_port: int = 5643) -> dict[str, Any]:
+def build_report(settings: Settings | None = None, *, bridge_port: int | None = None) -> dict[str, Any]:
     settings = settings or Settings.load()
     capture = capture_backend(settings)
-    extension = extension_state(settings)
+    port, token = _pairing(settings)
+    if bridge_port is None:
+        bridge_port = port
+    extension = _extension_state(bridge_port, token if bridge_port == port else None)
     from .updater import current_version
 
     return {
@@ -129,7 +170,7 @@ def build_report(settings: Settings | None = None, *, bridge_port: int = 5643) -
         "breadcrumbs_version": current_version(),
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "os": f"{platform.system()} {platform.release()}".strip(),
-        "data_dir_exists": data_dir().is_dir(),
+        "data_dir_exists": data_dir(create=False).is_dir(),
         "capture": capture,
         "bridge": {
             "port": bridge_port,
@@ -167,6 +208,8 @@ def format_report(report: dict[str, Any]) -> str:
     ]
     if report["extension"].get("bundled_version"):
         lines.append(f"  Bundled extension version: {report['extension']['bundled_version']}")
+    if report["extension"]["versions"]:
+        lines.append("  Connected versions: " + ", ".join(report["extension"]["versions"]))
     if report["hints"]:
         lines.append("")
         lines.append("Next steps:")
