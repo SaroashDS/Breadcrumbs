@@ -31,7 +31,7 @@ would duplicate the pairing flow and add a second thing to secure.
 ```json
 {
   "editor_instance_id": "vscode-run-uuid",
-  "workspace_id": "sha256-of-the-folder-uri",
+  "workspace_id": "installation-local-workspace-id",
   "label": "breadcrumbs",
   "focused": true,
   "window_id": "1"
@@ -41,7 +41,7 @@ would duplicate the pairing flow and add a second thing to secure.
 | Field | Meaning | Why it is shaped this way |
 | --- | --- | --- |
 | `editor_instance_id` | Random per editor process, not persisted | Tells a reload from a second window; expires on its own |
-| `workspace_id` | Hash of the folder URI | Lets the app group two windows of one project without ever storing the path |
+| `workspace_id` | HMAC-SHA256 of the canonical folder URI with a random installation key | Lets the app group two windows of one project without ever storing the path |
 | `label` | The folder's basename, or the workspace name | The only human-readable field, and the user can see it in the editor |
 | `focused` | Whether this window has OS focus | Distinguishes "open" from "in use", which the foreground app can also measure |
 | `window_id` | Editor-local window handle | Lets the app drop a report for a window that closed |
@@ -52,33 +52,34 @@ sentence in this document and a line in `docs/ACTIVITY.md`.
 
 ## Lifecycle
 
-1. **Opt in, per workspace.** The user runs a command in the editor for the
-   current workspace. Nothing reports until then, and the choice is stored per
-   `workspace_id`, not globally.
-2. **Pair once.** The user pastes the bridge address and token, exactly as the
-   browser extension does today. The token is stored in the editor's secret
-   storage, not in workspace settings (which are often committed).
-3. **Report on focus change only.** A report goes out when the editor gains or
-   loses focus, and when the workspace is closed. Not on every keystroke, not
-   on a timer.
-4. **Expire.** A report older than 30 seconds is stale and the app falls back
-   to the foreground app name. This is the same rule the browser bridge uses
-   for its own reports, and it is what keeps a crashed editor from pinning
-   context forever.
-5. **Paused capture stops reading.** With capture paused, the bridge keeps
-   accepting reports (so it does not have to buffer or drop them) but the
-   activity layer does not read them. Pausing is a read-side gate, as it is for
-   every other source.
+1. **Pair.** Store the bridge token and a separate random identifier key in
+   editor secret storage. Share the key across local windows. Workspace IDs
+   are pseudonymous. An unkeyed hash would let someone guess predictable
+   paths. The label can itself disclose a project name, so preview it first.
+2. **Register.** After local opt-in, show the user the ID to copy into
+   Breadcrumbs settings. Only explicit confirmation there adds that ID to
+   the local allowlist. Reports cannot register IDs. Removing an ID there
+   immediately drops its live windows and denies further reports. Disabling
+   reporting in the editor also stops renewals. Key rotation requires
+   registering new IDs and removing the old ones.
+3. **Renew.** On focus gain send a focused report and renew it every 10 seconds
+   while focused. On blur or close stop renewals and send a final unfocused
+   report clearing only that window. No keystroke triggers a report.
+4. **Expire.** After 30 seconds without a renewal, measured by the bridge's
+   monotonic clock, drop the window and fall back to the foreground app.
+   This tolerates two missed renewals while limiting stale editor attribution.
+   Browser reports retain their independent 45-second freshness window.
+5. **Pause.** Clear all live workspace context immediately. While paused,
+   discard incoming metadata without logging, retaining or queuing it.
+   On resume wait for a fresh report. Keep only the user's allowlist settings.
 
 ## Authentication and failure
 
-- Unauthenticated reports get `401` and are not stored, matching `/v1/status`.
-- A report with a `workspace_id` the user never opted into gets `403` and is
-  not stored. Opting in is a per-workspace allowlist, so a different workspace
-  in the same editor cannot report itself.
-- A stale `editor_instance_id` (one the app has seen expire) is accepted and
-  ignored, so a slow report from a closing window does not resurrect context.
-- Nothing retries automatically; the next focus change is the retry.
+Reject missing or invalid credentials with `401`. While paused, acknowledge
+authenticated reports with `204` and discard them. Otherwise reject unknown
+or revoked IDs with `403`. Check permission and capture state atomically with
+each update. Never replay buffered events. On transport failure wait for the
+next heartbeat or focus event. Stop on rejection until paired or approved again.
 
 ## What the app shows
 
@@ -98,7 +99,13 @@ Fixture-based, following `docs/TESTING.md`:
 - a report older than the expiry falls back to the foreground app name;
 - an unauthenticated report is rejected and changes nothing;
 - a report for a workspace that never opted in is rejected and changes nothing;
-- a paused capture stores the report but does not read it;
+- keep focus for five minutes with ten-second renewals and verify continuous
+  attribution, then stop renewals and verify fallback at 30 seconds;
+- pause with a live window, send another label during pause and verify neither
+  label remains after resume until a new report arrives;
+- register an ID, accept a report, revoke it and verify immediate removal
+  and a 403 on the next report;
+- check that the same URI under two installation keys produces distinct IDs;
 - two windows of one project group under one `workspace_id`, while two
   projects stay separate;
 - with the integration absent, the timer, breaks and app-level scope behave
@@ -113,9 +120,3 @@ Fixture-based, following `docs/TESTING.md`:
 2. **Multi-root workspaces.** One `workspace_id` for the workspace, or one per
    folder? The proposal assumes one, which keeps grouping simple and makes the
    label unambiguous.
-3. **Where the opt-in lives.** A command in the editor (needs an extension), or
-   a line in the app's config that the editor reads (needs no extension but
-   asks the user to copy an id). The first is fewer steps; the second is
-   smaller to build and keeps the editor side to a report-only shim.
-
-Answering these three is enough to turn this into an implementation issue.
